@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from vnstock_oapi.core import vocabulary
+from vnstock_oapi.core import ratelimit, vocabulary
 from vnstock_oapi.core.auth import PublicAuth
 from vnstock_oapi.core.source import Builder, Op, Plan, SourceSpec
 from vnstock_oapi.core.timeutil import to_datetime
@@ -367,6 +367,8 @@ SPEC = SourceSpec(
     api_version="v3",
     # 6000 weight a minute per IP; the heaviest declared call here weighs 20 (exchangeInfo).
     rate_per_second=2,
+    # Binance reports the weight used this minute, not what is left (X-MBX-USED-WEIGHT-1M).
+    rate_headers=ratelimit.binance,
     check=_check,
     docs=DOC,
     body_error=body_error,

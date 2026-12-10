@@ -132,3 +132,21 @@ def test_tcbs_intraday_countback_uses_weekdays() -> None:
     # 2026-10-21 (Wed) to 2026-10-27 (Tue) is 7 calendar days but 5 weekdays.
     (plan,) = source.plan("ohlc", "FPT", start="2026-10-21", end="2026-10-27", interval="1m")
     assert plan.params["countBack"] == 5 * 270
+
+
+def test_tcbs_futures_bars_use_the_stock_type_and_krx_code() -> None:
+    source = make_source(tcbs.SPEC, lambda r: json_response(200, {}))
+    (plan,) = source.plan(
+        "ohlc", "41i1gc000", start="2026-10-21", end="2026-10-27", interval="1H", asset="futures"
+    )
+    assert plan.operation == "stock/bars"
+    assert plan.params["ticker"] == "41I1GC000" and plan.params["type"] == "stock"
+    assert plan.params["countBack"] == 5 * 7  # futures 1H days hold 5 or 6 bars: sized up
+
+
+def test_tcbs_futures_daily_bars_are_refused_not_cut_to_one_session() -> None:
+    from vnstock_oapi.errors import InputError
+
+    source = make_source(tcbs.SPEC, lambda r: json_response(200, {}))
+    with pytest.raises(InputError, match="1H"):
+        source.plan("ohlc", "41I1GC000", start="2026-10-01", end="2026-10-27", interval="1D", asset="futures")

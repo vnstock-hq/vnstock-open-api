@@ -9,6 +9,7 @@ import httpx
 import pytest
 from conftest import json_response, make_source
 
+from vnstock_oapi.core.transport import RETRY_MARGIN_S
 from vnstock_oapi.errors import (
     AuthError,
     CredentialError,
@@ -179,7 +180,7 @@ def test_fhsc_429_waits_for_reset_once(monkeypatch) -> None:
         ]
     )
     out = make_source(fhsc.SPEC, lambda r: next(replies), sleeps=sleeps).quote("FPT")
-    assert sleeps == [1.0] and out[0].transport["request_count"] == 2
+    assert sleeps == [1.0 + RETRY_MARGIN_S] and out[0].transport["request_count"] == 2
 
 
 def test_body_error_source_parses_json_once_per_response(monkeypatch) -> None:

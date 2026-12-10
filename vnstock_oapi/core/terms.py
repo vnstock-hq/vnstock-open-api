@@ -29,7 +29,7 @@ class Terms:
     checked_at: str
     summary: tuple[str, ...]
     note: str
-    # Where to get an account or a plan; a referral link says so in signup_note.
+    # Where to get an account, a plan or a key; a referral link says so in signup_note.
     signup_url: str = ""
     signup_note: str = ""
     # Days a key works before the source makes the user issue a new one; 0: keys do not expire.
@@ -43,7 +43,7 @@ class Terms:
             lines.append(self.note)
         if self.signup_url:
             note = f" ({self.signup_note})" if self.signup_note else ""
-            lines.append(f"Đăng ký gói: {self.signup_url}{note}")
+            lines.append(f"Đăng ký, lấy khoá: {self.signup_url}{note}")
         if self.key_valid_days:
             lines.append(f"Khoá dùng được {self.key_valid_days} ngày, sau đó phải tạo khoá mới")
         return "\n".join(lines)

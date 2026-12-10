@@ -21,13 +21,16 @@ from vnstock_oapi.errors import CredentialError
 
 __all__ = [
     "KEYRING_SERVICE",
+    "KEYS_GUIDE_URL",
     "CredentialField",
     "Credentials",
+    "bad_characters",
     "env_name",
     "read_dotenv",
     "load",
     "keyring_set",
     "keyring_delete",
+    "no_keyring_message",
 ]
 
 logger = logging.getLogger("vnstock_oapi.credentials")
@@ -99,6 +102,30 @@ def read_dotenv(path: Path | None = None) -> dict[str, str]:
     return values
 
 
+def bad_characters(value: str) -> str:
+    """Explain why a key value cannot go into an HTTP header; empty when it can.
+
+    Giải thích vì sao một khoá không đặt được vào header HTTP; rỗng khi đặt được.
+
+    Keys issued by a source are printable ASCII. A control character usually comes from pressing
+    Ctrl+V in a console window that does not paste into a hidden prompt (``U+0016``); such a key is
+    rejected by the source without saying the key is wrong. A non-ASCII letter usually comes from a Vietnamese
+    input method left on.
+    """
+    bad = sorted({char for char in value.strip() if not " " <= char <= "~"})
+    if not bad:
+        return ""
+    codes = ", ".join(f"U+{ord(char):04X}" for char in bad)
+    if "\x16" in bad:
+        return (
+            f"khoá có ký tự điều khiển ({codes}), thường do bấm Ctrl+V ở cửa sổ dòng lệnh không dán được "
+            "vào ô nhập ẩn. Dán bằng chuột phải, hoặc mở Windows Terminal rồi nhập lại"
+        )
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in bad):
+        return f"khoá có ký tự điều khiển ({codes}). Chép lại khoá từ trang của nguồn rồi nhập lại"
+    return f"khoá có ký tự ngoài bảng ASCII ({codes}). Tắt bộ gõ tiếng Việt rồi nhập lại"
+
+
 def _keyring_get(source: str, profile: str, field: str) -> str | None:
     try:
         import keyring
@@ -108,21 +135,47 @@ def _keyring_get(source: str, profile: str, field: str) -> str | None:
         return None
 
 
-def keyring_set(source: str, profile: str, field: str, value: str) -> None:
+# Where the key-storage options are written up for users (keyring, environment, .env, Colab Secrets).
+KEYS_GUIDE_URL = "https://vnstocks.com/docs/vnstock/v6/cai-dat#luu-khoa-ket-noi-an-toan-tren-may"
+
+
+def no_keyring_message(error: str, env_names: tuple[str, ...]) -> str:
+    """What to do when the keyring cannot store a key: the exact variable names, the two ways, the guide.
+
+    Hướng dẫn khi keyring không cất được khoá: tên biến đúng của nguồn, hai cách đặt, đường dẫn tài liệu.
+    """
+    names = env_names or ("<NGUỒN>_API_KEY",)
+    listed = ", ".join(names)
+    lines = "\n".join(f"       {name}=<giá trị>" for name in names)
+    colab = "\n".join(f'       os.environ["{name}"] = userdata.get("{name}")' for name in names)
+    return (
+        f"Không cất được khoá vào keyring ({error}), khoá chưa được lưu. Máy này không có keyring "
+        "(thường gặp trên Google Colab, Kaggle, Codespaces, Docker, máy chủ Linux, WSL). Đặt khoá theo "
+        "một trong hai cách:\n"
+        f"  1. Biến môi trường {listed}. Trên Colab: lưu vào mục Secrets (biểu tượng chìa khoá) rồi chạy\n"
+        f"       from google.colab import userdata; import os\n{colab}\n"
+        "  2. Tệp .env ở thư mục đang chạy lệnh, mỗi biến một dòng (chmod 600, thêm .env vào .gitignore):\n"
+        f"{lines}\n"
+        f"Hướng dẫn: {KEYS_GUIDE_URL}"
+    )
+
+
+def keyring_set(
+    source: str, profile: str, field: str, value: str, *, env_names: tuple[str, ...] = ()
+) -> None:
     """Store one field in the keyring; a machine without one gets ``CredentialError``, not a traceback.
 
     Cất một trường vào keyring; máy không có keyring thì báo ``CredentialError``, không văng traceback.
+
+    ``env_names`` are the variables that would hold the source's keys instead, named in that error.
     """
     try:
         import keyring
 
         keyring.set_password(KEYRING_SERVICE, f"{source}/{profile}/{field}", value)
     except Exception as exc:  # noqa: BLE001 (every backend failure means the key was not stored)
-        raise CredentialError(
-            f"Không cất được khoá vào keyring ({type(exc).__name__}), khoá chưa được lưu. Đặt khoá trong "
-            "biến môi trường hoặc tệp .env ở thư mục đang chạy; tên biến có ở `vnstock-oapi status`",
-            source=source,
-        ) from None
+        names = env_names or (env_name(source, profile, field.upper()),)
+        raise CredentialError(no_keyring_message(type(exc).__name__, names), source=source) from None
 
 
 def keyring_delete(source: str, profile: str, field: str) -> None:
@@ -164,6 +217,10 @@ def load(
             raw = _keyring_get(source, profile, field.name)
             origin = "keyring" if raw else ""
         if raw:
+            problem = bad_characters(raw)
+            if problem:
+                fix = f": `vnstock-oapi keys set {source}`" if origin == "keyring" else ""
+                raise CredentialError(f"{name} (lấy từ {origin}): {problem}{fix}", source=source)
             try:
                 values[field.name] = Secret(raw)
             except ValueError:
@@ -189,4 +246,4 @@ def _signup_hint(source: str) -> str:
     if not terms.signup_url:
         return ""
     note = f" ({terms.signup_note})" if terms.signup_note else ""
-    return f". Chưa có tài khoản: {terms.signup_url}{note}"
+    return f". Lấy khoá tại: {terms.signup_url}{note}"

@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import pickle
 import re
+import socket
 import ssl
 
 import httpx
 import pytest
 
-from vnstock_oapi.core import credentials
+from vnstock_oapi.core import credentials, netdiag
 from vnstock_oapi.core.envelope import Envelope, Envelopes, load, wrap
 from vnstock_oapi.core.redact import mask_bearer, redact, safe_url
 from vnstock_oapi.core.secret import Secret
 from vnstock_oapi.core.session_store import SessionStore
-from vnstock_oapi.core.transport import TLS_REFUSED, USER_AGENT, Transport, _wait_seconds, tls_context
+from vnstock_oapi.core.transport import RETRY_MARGIN_S, USER_AGENT, Transport, _wait_seconds, tls_context
 from vnstock_oapi.errors import CredentialError, NetworkError, PolicyError, RateLimitError
 
 
@@ -163,7 +165,7 @@ def test_transport_429_waits_once_then_stops() -> None:
     sleeps: list[float] = []
     with pytest.raises(RateLimitError):
         _transport(handler, sleeps).request("GET", "https://api.ssi.com.vn/x")
-    assert len(calls) == 2 and sleeps == [2.0]
+    assert len(calls) == 2 and sleeps == [2.0 + RETRY_MARGIN_S]
 
     calls.clear()
 
@@ -255,12 +257,90 @@ def test_a_refused_certificate_says_where_to_look() -> None:
     refused = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
     with pytest.raises(NetworkError) as caught:
         _refuse("handshake failed", refused).request("GET", "https://example.com/x")
-    assert caught.value.message == TLS_REFUSED
+    assert caught.value.reason == "tls_untrusted"
+    assert caught.value.message.startswith("Máy này không tin chứng chỉ")
+    assert "quét HTTPS" in caught.value.hint
 
 
-def test_a_refused_connection_stays_a_connection_error() -> None:
+@pytest.fixture
+def no_proxy(monkeypatch):  # type: ignore[no-untyped-def]
+    """Diagnose as if the machine goes direct, whatever this test machine has configured."""
+    monkeypatch.setattr(netdiag, "proxy_in_use", lambda url: None)
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason", "said"),
+    [
+        (socket.gaierror(11001, "getaddrinfo failed"), "dns", "lỗi DNS"),
+        (ConnectionRefusedError(61, "Connection refused"), "refused", "tường lửa"),
+        (ConnectionResetError(10054, "An existing connection was closed"), "reset", "cắt giữa chừng"),
+        (ssl.SSLEOFError(8, "EOF occurred in violation of protocol"), "reset", "cắt giữa chừng"),
+        (OSError(errno.ENETUNREACH, "Network is unreachable"), "unreachable", "không có đường mạng"),
+        (OSError(5, "something new"), "other", "Lỗi kết nối tới example.com"),
+    ],
+)
+def test_a_connect_error_names_its_cause(no_proxy, cause, reason, said) -> None:  # type: ignore[no-untyped-def]
     with pytest.raises(NetworkError) as caught:
-        refused = ConnectionRefusedError(61, "refused")
-        _refuse("connection refused", refused).request("GET", "https://example.com/x")
-    assert caught.value.message.startswith("Lỗi kết nối")
+        _refuse("connect failed", cause).request("GET", "https://example.com/x?token=abc")
+    error = caught.value
+    assert (error.reason, error.source) == (reason, "ssi")
+    assert said in error.message and error.message.endswith(error.hint)
+    assert error.detail == f"{type(cause).__name__}: {' '.join(str(cause).split())}"
+    assert f"reason={reason}" in str(error) and "detail=" in str(error)
+    assert "abc" not in str(error) and error.__cause__ is None
 
+
+def test_timeouts_say_how_long_and_name_foreign_ips(no_proxy) -> None:  # type: ignore[no-untyped-def]
+    def connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    def read(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    cases = ((connect, "connect_timeout", "IP nước ngoài"), (read, "timeout", "30 giây"))
+    for handler, reason, said in cases:
+        client = httpx.Client(transport=httpx.MockTransport(handler), timeout=httpx.Timeout(30, connect=10))
+        with pytest.raises(NetworkError) as caught:
+            Transport("ssi", frozenset({"example.com"}), client=client).request("GET", "https://example.com/x")
+        assert caught.value.reason == reason and said in caught.value.message
+
+
+def test_a_failure_through_a_proxy_blames_the_proxy_never_shows_it(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@127.0.0.1:9")
+    assert netdiag.proxy_in_use("https://example.com/x") == "HTTPS_PROXY"
+    with pytest.raises(NetworkError) as caught:
+        _refuse("refused", ConnectionRefusedError(61, "Connection refused")).request("GET", "https://example.com/x")
+    assert caught.value.reason == "proxy" and "HTTPS_PROXY" in caught.value.message
+    assert "secret" not in str(caught.value) and "127.0.0.1" not in str(caught.value)
+    monkeypatch.setenv("NO_PROXY", "example.com")
+    assert netdiag.proxy_in_use("https://example.com/x") is None
+
+
+def test_a_proxy_from_system_settings_is_named_as_such(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(netdiag.urllib.request, "getproxies", lambda: {"https": "http://10.0.0.1:8080"})
+    monkeypatch.setattr(netdiag.urllib.request, "proxy_bypass", lambda host: False)
+    assert netdiag.proxy_in_use("https://example.com/x") == "system"
+    found = netdiag.explain(httpx.ProxyError("502 Bad Gateway"), "https://example.com/x")
+    assert found.reason == "proxy" and "cài đặt mạng" in found.message and "10.0.0.1" not in found.message
+
+
+def test_detail_hides_credentials_in_urls_and_stays_short() -> None:
+    long = OSError(5, "via http://user:pw@proxy.local:3128 " + "x" * 400)
+    found = netdiag.explain(long, "https://example.com/", trust_env=False)
+    assert found.detail is not None and "pw@" not in found.detail and "***@" in found.detail
+    assert len(found.detail) <= netdiag.DETAIL_MAX
+    assert found.reason in netdiag.REASONS
+
+
+def test_credentials_with_characters_no_header_carries_are_named(monkeypatch) -> None:
+    fields = (credentials.CredentialField("api_key", "API_KEY"),)
+    with pytest.raises(CredentialError, match=r"DNSE_API_KEY \(lấy từ env\).*U\+0016.*Ctrl\+V"):
+        credentials.load("dnse", "default", fields, environ={"DNSE_API_KEY": "\x16"}, dotenv={})
+    monkeypatch.setattr(credentials, "_keyring_get", lambda *_: "ab\tcd")
+    with pytest.raises(CredentialError, match="keys set dnse"):
+        credentials.load("dnse", "default", fields, environ={}, dotenv={})
+    assert credentials.bad_characters("  plain-key-123  ") == ""

@@ -21,9 +21,11 @@ from typing import Any
 
 from vnstock_oapi.core import credentials as credentials_mod
 from vnstock_oapi.core import key_dates
+from vnstock_oapi.core import ratelimit as ratelimit_mod
 from vnstock_oapi.core.auth import Auth
 from vnstock_oapi.core.credentials import CredentialField, Credentials
 from vnstock_oapi.core.envelope import Envelope, Envelopes
+from vnstock_oapi.core.ratelimit import Reader
 from vnstock_oapi.core.redact import RedactFilter, mask_bearer, redact, safe_url
 from vnstock_oapi.core.terms import Terms, load_terms
 from vnstock_oapi.core.transport import USER_AGENT, Response, Transport
@@ -31,6 +33,7 @@ from vnstock_oapi.errors import (
     AuthError,
     ClockSkewError,
     InputError,
+    NetworkError,
     OapiError,
     SourceError,
     UnsupportedError,
@@ -109,6 +112,8 @@ class SourceSpec:
     api_version: str = ""
     static_headers: Callable[[], dict[str, str]] = dict
     rate_per_second: float | None = None
+    # Reads the rate-limit headers of a response (``ratelimit.standard``: ``X-RateLimit-*``); None: none.
+    rate_headers: Reader | None = ratelimit_mod.standard
     check: Callable[[], Plan] | None = None
     docs: str = ""
     # Sources that report errors inside the body, even with HTTP 200.
@@ -159,6 +164,7 @@ class Source:
                 self.spec.hosts,
                 rate_per_second=self.spec.rate_per_second,
                 user_agent=self.spec.user_agent,
+                rate_headers=self.spec.rate_headers,
             )
         return self._transport
 
@@ -258,6 +264,17 @@ class Source:
             return {"valid_days": valid_days, "origin": ", ".join(sorted(origins))}
         return key_dates.rotation(valid_days, key_dates.stored_on(self.name, self.profile))
 
+    def rate_limits(self) -> list[dict[str, Any]]:
+        """What the source last said about its rate limit in this process, one row per bucket.
+
+        Hạn mức nguồn báo ở phản hồi gần nhất trong tiến trình này, mỗi nhóm một dòng. Không gửi gì; rỗng
+        khi chưa gọi lần nào hoặc nguồn không báo. ``bucket`` là đường dẫn endpoint, ``*`` khi hạn mức tính
+        cho cả nguồn.
+        """
+        if self._transport is None:
+            return []
+        return [reading.as_dict() for reading in self._transport.rate_limits()]
+
     def check(self) -> dict[str, Any]:
         """Find the keys and make the source's cheapest call. Errors go in the row, not raised.
 
@@ -276,6 +293,15 @@ class Source:
         except OapiError as exc:
             row["ok"] = False
             row["error"] = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, NetworkError):
+                # Why the source was not reached, apart, so a caller shows the fix without parsing text.
+                found = (("error_reason", exc.reason), ("error_hint", exc.hint), ("error_detail", exc.detail))
+                for key, value in found:
+                    if value:
+                        row[key] = value
+        limits = self.rate_limits()
+        if limits:
+            row["rate_limit"] = limits
         return row
 
     def forget_credentials(self) -> None:

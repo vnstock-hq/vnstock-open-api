@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from vnstock_oapi.core import vocabulary
+from vnstock_oapi.core import ratelimit, vocabulary
 from vnstock_oapi.core.auth import (
     UNKNOWN_EXPIRY_FALLBACK_S,
     TokenAuth,
@@ -415,6 +415,8 @@ SPEC = SourceSpec(
     extras=EXTRAS,
     api_version="v3",
     rate_per_second=10,
+    # Counted per endpoint per second: wait out the second instead of meeting a 429.
+    rate_headers=ratelimit.fixed_window(1.0),
     user_agent=SDK_USER_AGENT,
     check=lambda: Plan("data-indexList", {}),
     docs=DOC,

@@ -92,6 +92,20 @@ def cmd_status(args: argparse.Namespace) -> None:
     _print(oapi.status(args.profile))
 
 
+KEY_TRIES = 3
+
+
+def _ask_key(prompt: str) -> str:
+    """Ask for one key field; a value with characters no header can carry is asked again, never stored."""
+    for _ in range(KEY_TRIES):
+        value = getpass.getpass(prompt)
+        problem = creds_mod.bad_characters(value)
+        if not problem:
+            return value
+        print(f"Chưa cất: {problem}", file=sys.stderr)
+    raise SystemExit("Khoá chưa được cất")
+
+
 def cmd_keys(args: argparse.Namespace) -> None:
     source = _source(args)
     if not source.spec.credentials:
@@ -101,12 +115,22 @@ def cmd_keys(args: argparse.Namespace) -> None:
         if args.action == "delete":
             creds_mod.keyring_delete(source.name, source.profile, field.name)
             continue
-        value = getpass.getpass(f"{source.spec.title} · {field.label or field.name}: ")
+        value = _ask_key(f"{source.spec.title} · {field.label or field.name}: ")
         if not value.strip():
             if field.required:
                 raise SystemExit(f"{field.name} không được để trống")
             continue
-        creds_mod.keyring_set(source.name, source.profile, field.name, value.strip())
+        creds_mod.keyring_set(
+            source.name,
+            source.profile,
+            field.name,
+            value.strip(),
+            env_names=tuple(
+                creds_mod.env_name(source.name, source.profile, f.env_suffix)
+                for f in source.spec.credentials
+                if f.required
+            ),
+        )
     source.forget_credentials()  # reload credentials if the same process reads data right after
     # The day a key is stored counts as the day it was issued: used to track key expiry.
     if args.action == "delete":

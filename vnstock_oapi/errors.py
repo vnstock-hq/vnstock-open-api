@@ -49,18 +49,17 @@ class OapiError(Exception):
         self.code = code
         self.url = url
 
-    def __str__(self) -> str:
-        context = [
-            f"{name}={value}"
-            for name, value in (
-                ("source", self.source),
-                ("operation", self.operation),
-                ("http_status", self.http_status),
-                ("code", self.code),
-                ("url", self.url),
-            )
-            if value is not None
+    def _context(self) -> list[tuple[str, object]]:
+        return [
+            ("source", self.source),
+            ("operation", self.operation),
+            ("http_status", self.http_status),
+            ("code", self.code),
+            ("url", self.url),
         ]
+
+    def __str__(self) -> str:
+        context = [f"{name}={value}" for name, value in self._context() if value is not None]
         return f"{self.message} ({', '.join(context)})" if context else self.message
 
 
@@ -121,7 +120,32 @@ class NetworkError(OapiError):
     """Timeout, connection or TLS failure.
 
     Hết thời gian chờ, mất kết nối, hoặc lỗi TLS.
+
+    Attributes:
+        reason: Why, when known: one of ``vnstock_oapi.core.netdiag.REASONS`` (``dns``, ``proxy``,
+            ``refused``, ``reset``, ``unreachable``, ``connect_timeout``, ``timeout``, ``tls_untrusted``,
+            ``other``).
+        hint: What the user can do; also the end of the message.
+        detail: ``Type: text`` of the innermost cause (for example ``gaierror: [Errno 11001] getaddrinfo
+            failed``), for bug reports. Never holds a key or a proxy address.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        hint: str | None = None,
+        detail: str | None = None,
+        **context: object,
+    ) -> None:
+        super().__init__(message, **context)  # type: ignore[arg-type]
+        self.reason = reason
+        self.hint = hint
+        self.detail = detail
+
+    def _context(self) -> list[tuple[str, object]]:
+        return [*super()._context(), ("reason", self.reason), ("detail", self.detail)]
 
 
 class SourceError(OapiError):

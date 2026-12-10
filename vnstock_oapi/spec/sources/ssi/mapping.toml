@@ -1,5 +1,7 @@
 source = "ssi"
 
+futures_continuous = ["VN30"]
+
 [interval]
 "1m" = "1m"
 "3m" = "3m"

@@ -2,6 +2,8 @@ source = "dnse"
 title = "DNSE Lightspeed API"
 terms_url = "https://hdsd.dnse.com.vn/die-u-khoa-n-di-ch-vu-dnse/dieu-khoan-san-pham-dich-vu/dieu-khoan-san-pham-lightspeed-api"
 docs_url = "https://developers.dnse.com.vn/docs/guide/intro/authentication/"
+signup_url = "https://entradex.dnse.com.vn/thong-tin-ca-nhan/light-speed"
+signup_note = "đăng nhập EntradeX rồi làm từ bước 2 của hướng dẫn DNSE https://developers.dnse.com.vn/docs/guide/intro/register_guide/; API Secret chỉ hiện một lần, lưu ngay"
 checked_at = "2026-10-27"
 summary = [
   "§2(đ): dữ liệu chỉ phục vụ mục đích của chính Khách hàng có tài khoản, đúng phạm vi điều khoản nêu (xem nguyên văn).",

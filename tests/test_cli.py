@@ -83,7 +83,18 @@ def test_keys_set_on_a_machine_without_keyring_explains_itself(monkeypatch, caps
     assert main(["keys", "set", "fhsc"]) == 1
     seen = capsys.readouterr()
     assert "NoKeyringError" in seen.err and ".env" in seen.err
+    assert "FHSC_API_KEY=<giá trị>" in seen.err and 'userdata.get("FHSC_API_KEY")' in seen.err
+    assert "cai-dat#luu-khoa-ket-noi-an-toan-tren-may" in seen.err
     assert "canary-secret-value" not in seen.out + seen.err
+
+
+def test_no_keyring_message_names_every_required_variable() -> None:
+    from vnstock_oapi.core.credentials import no_keyring_message
+
+    text = no_keyring_message("NotImplementedError", ("SSI_CONSUMER_ID", "SSI_CONSUMER_SECRET"))
+    assert "SSI_CONSUMER_ID, SSI_CONSUMER_SECRET" in text
+    assert "SSI_CONSUMER_SECRET=<giá trị>" in text
+    assert 'os.environ["SSI_CONSUMER_SECRET"] = userdata.get("SSI_CONSUMER_SECRET")' in text
 
 
 def test_keys_on_a_source_without_keys_says_so(capsys) -> None:
@@ -163,3 +174,33 @@ def test_a_source_that_retires_keys_is_counted_down_from_keys_set(monkeypatch, c
 
     assert main(["keys", "delete", "fhsc"]) == 0
     assert key_dates.stored_on("fhsc", "default") is None
+
+
+def test_keys_set_refuses_a_pasted_control_character(monkeypatch, capsys) -> None:
+    """Ctrl+V in an old Windows console types U+0016 into getpass; such a key is never stored."""
+    import keyring
+
+    from vnstock_oapi.cli import main
+
+    stored: dict[str, str] = {}
+    monkeypatch.setattr(keyring, "set_password", lambda _s, name, value: stored.__setitem__(name, value))
+    answers = iter(["\x16", "\x16", "good-key"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: next(answers))
+    assert main(["keys", "set", "fmp"]) == 0
+    assert list(stored.values()) == ["good-key"]
+    assert capsys.readouterr().err.count("Ctrl+V") == 2
+
+    stored.clear()
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "khoá")
+    with pytest.raises(SystemExit, match="chưa được cất"):
+        main(["keys", "set", "fmp"])
+    assert not stored and "bộ gõ tiếng Việt" in capsys.readouterr().err
+
+
+def test_dnse_points_to_its_key_page_and_the_step_to_start_from() -> None:
+    from vnstock_oapi.core.terms import load_terms
+
+    terms = load_terms("dnse")
+    assert terms.signup_url == "https://entradex.dnse.com.vn/thong-tin-ca-nhan/light-speed"
+    assert "bước 2" in terms.signup_note and "register_guide" in terms.signup_note
+    assert "Đăng ký, lấy khoá: https://entradex.dnse.com.vn" in str(terms)

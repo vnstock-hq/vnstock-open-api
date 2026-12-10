@@ -14,8 +14,12 @@ fork that keeps this file:
   without library or project branding; no outbound request carries the word ``vnstock``. A built-in
   source whose REST gateway requires its official SDK header declares it in ``SourceSpec.user_agent``;
   registered extension sources always use the default ``USER_AGENT``.
-- 429: wait exactly ``Retry-After`` (or ``X-RateLimit-Reset``) once, at most 30 s, then give up. No
-  other retries.
+- 429: wait ``Retry-After`` (or ``X-RateLimit-Reset``) once, plus :data:`RETRY_MARGIN_S` because the
+  header counts whole seconds, at most 30 s, then give up. No other retries.
+- The rate-limit headers of every response are read (the source's ``rate_headers`` reader, see
+  :mod:`~vnstock_oapi.core.ratelimit`) and the last reading per bucket is kept. A bucket the source
+  reported as used up waits for its reset before the next request (at most 30 s), or is refused with
+  :class:`RateLimitError` without sending, so a known 429 is never provoked.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from vnstock_oapi.core import netdiag, ratelimit
+from vnstock_oapi.core.ratelimit import SOURCE_WIDE, RateLimit, Reader
 from vnstock_oapi.core.redact import RedactFilter, safe_url
 from vnstock_oapi.errors import NetworkError, PolicyError, RateLimitError
 
@@ -47,13 +53,11 @@ UNDISCLOSED = ("vnstock",)
 CONNECT_TIMEOUT_S = 10.0
 READ_TIMEOUT_S = 30.0
 RETRY_AFTER_CAP_S = 30.0
+# Added to a wait after a 429: ``Retry-After: 1`` is rounded to the second, and a retry sent exactly one
+# second later can still fall in the window that refused it.
+RETRY_MARGIN_S = 0.25
 _UNSET: Any = object()
 _INVALID_JSON: Any = object()
-TLS_REFUSED = (
-    "Máy này không tin chứng chỉ của nguồn dữ liệu. Thường do phần mềm diệt virus hoặc mạng nơi làm việc "
-    "đang quét kết nối HTTPS; tắt tính năng quét HTTPS hoặc thêm máy chủ của nguồn vào danh sách ngoại lệ "
-    "rồi thử lại"
-)
 
 
 @functools.lru_cache(maxsize=1)
@@ -74,16 +78,6 @@ def tls_context() -> ssl.SSLContext:
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=certifi.where())
     return context
-
-
-def _certificate_refused(exc: BaseException) -> bool:
-    """Whether a refused certificate sits anywhere in the exception's cause chain."""
-    seen: BaseException | None = exc
-    while seen is not None:
-        if isinstance(seen, ssl.SSLCertVerificationError) or "certificate verify failed" in str(seen).lower():
-            return True
-        seen = seen.__cause__ or seen.__context__
-    return False
 
 
 @dataclass
@@ -152,17 +146,23 @@ def _wait_seconds(headers: Mapping[str, str], now: float | None = None) -> float
 
     Số giây phải chờ sau 429: ``Retry-After``; không có thì ``X-RateLimit-Reset``.
 
-    ``X-RateLimit-Reset`` is an epoch in seconds at FHSC; a small value is read as a delay instead.
+    ``X-RateLimit-Reset`` is an epoch in seconds at FHSC and DNSE; epoch milliseconds are read too, and
+    a small value is read as a delay.
     """
-    wait = _retry_after_seconds(headers.get("Retry-After"))
+    wait = _retry_after_seconds(ratelimit._header(headers, "Retry-After"))
     if wait is not None:
         return wait
-    reset = _retry_after_seconds(headers.get("X-RateLimit-Reset"))
-    if reset is None:
-        return None
-    if reset > 1e9:
-        return max(reset - (time.time() if now is None else now), 0.0)
-    return reset
+    now = time.time() if now is None else now
+    reset = ratelimit.reset_epoch(ratelimit._header(headers, "X-RateLimit-Reset"), now)
+    return None if reset is None else max(reset - now, 0.0)
+
+
+def _clock_text(epoch: float) -> str:
+    from datetime import datetime
+
+    from vnstock_oapi.core.timeutil import VN_TZ
+
+    return datetime.fromtimestamp(epoch, VN_TZ).strftime("%H:%M:%S %d/%m")
 
 
 class Transport:
@@ -180,10 +180,16 @@ class Transport:
         client: httpx.Client | None = None,
         sleep: Any = time.sleep,
         user_agent: str = USER_AGENT,
+        rate_headers: Reader | None = ratelimit.standard,
+        clock: Any = time.time,
     ) -> None:
         self.source = source
         self.allowed_hosts = allowed_hosts
         self._sleep = sleep or time.sleep
+        self._clock = clock or time.time
+        self._rate_headers = rate_headers
+        self._readings: dict[str, RateLimit] = {}
+        self._readings_lock = threading.Lock()
         self._limiter = _RateLimiter(rate_per_second, sleep=self._sleep)
         self._client = client or httpx.Client(
             verify=tls_context(),
@@ -227,6 +233,57 @@ class Transport:
                 url=safe_url(url),
             )
 
+    def rate_limits(self) -> list[RateLimit]:
+        """The last reading of each bucket, endpoint path order; empty before any response.
+
+        Lần đọc hạn mức gần nhất của từng nhóm; rỗng khi chưa có phản hồi nào.
+        """
+        with self._readings_lock:
+            return [self._readings[key] for key in sorted(self._readings)]
+
+    def _observe(self, path: str, headers: Mapping[str, str]) -> None:
+        if self._rate_headers is None:
+            return
+        try:
+            reading = self._rate_headers(headers, path, self._clock())
+        except Exception:  # noqa: BLE001 - a header the reader cannot parse never fails the request
+            logger.debug("Không đọc được header hạn mức của %s", self.source)
+            return
+        if reading is None:
+            return
+        with self._readings_lock:
+            self._readings[reading.bucket] = reading
+        if reading.low:
+            logger.info(
+                "%s: còn %s/%s yêu cầu cho %s", self.source, reading.remaining, reading.limit, reading.bucket
+            )
+
+    def _respect(self, path: str, url: str) -> None:
+        """Wait for, or refuse before sending, a bucket the source said is used up."""
+        now = self._clock()
+        with self._readings_lock:
+            used_up = [
+                r for key in (path, SOURCE_WIDE) if (r := self._readings.get(key)) is not None and r.exhausted
+            ]
+        for reading in used_up:
+            wait = reading.wait_seconds(now)
+            if wait is None:
+                continue  # the source gave no reset: send, and let a 429 say when
+            if wait > RETRY_AFTER_CAP_S:
+                raise RateLimitError(
+                    f"Đã dùng hết hạn mức {reading.limit} yêu cầu của {self.source}; nguồn đặt lại lúc "
+                    f"{_clock_text(float(reading.reset_at or now))}. Chưa gửi yêu cầu này",
+                    retry_after=wait,
+                    source=self.source,
+                    url=safe_url(url),
+                )
+            if wait > 0:
+                logger.info("%s báo đã hết hạn mức, chờ %.1f giây tới lúc đặt lại", self.source, wait)
+                self._sleep(wait)
+            with self._readings_lock:
+                if self._readings.get(reading.bucket) is reading:
+                    del self._readings[reading.bucket]
+
     def _send(
         self,
         method: str,
@@ -238,16 +295,29 @@ class Transport:
         self._limiter.wait()
         try:
             return self._client.request(method, url, params=params, json=json, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise NetworkError(
-                f"Hết thời gian chờ: {type(exc).__name__}", source=self.source, url=safe_url(url)
-            ) from None
         except httpx.TransportError as exc:
-            if _certificate_refused(exc):
-                raise NetworkError(TLS_REFUSED, source=self.source, url=safe_url(url)) from None
-            raise NetworkError(
-                f"Lỗi kết nối: {type(exc).__name__}", source=self.source, url=safe_url(url)
-            ) from None
+            # ``from None``: the chain may hold the request, so only the diagnosis travels on.
+            raise self._network_error(exc, url) from None
+
+    def _network_error(self, exc: httpx.TransportError, url: str) -> NetworkError:
+        """Turn an httpx failure into a :class:`NetworkError` that names the cause and the fix."""
+        timeout = self._client.timeout
+        found = netdiag.explain(
+            exc,
+            url,
+            trust_env=self._client.trust_env,
+            connect_timeout_s=timeout.connect or CONNECT_TIMEOUT_S,
+            read_timeout_s=timeout.read or READ_TIMEOUT_S,
+        )
+        logger.debug("%s: %s (%s)", self.source, found.reason, " <- ".join(found.chain))
+        return NetworkError(
+            found.message,
+            reason=found.reason,
+            hint=found.hint,
+            detail=found.detail,
+            source=self.source,
+            url=safe_url(url),
+        )
 
     def request(
         self,
@@ -261,9 +331,12 @@ class Transport:
     ) -> Response:
         method = method.upper()
         self._check(method, url, allow_post)
+        path = urlsplit(url).path
+        self._respect(path, url)
         started = time.monotonic()
         count = 1
         resp = self._send(method, url, params, json, headers)
+        self._observe(path, resp.headers)
         if resp.status_code == 429:
             wait = _wait_seconds(resp.headers)
             if wait is None or wait > RETRY_AFTER_CAP_S:
@@ -274,10 +347,12 @@ class Transport:
                     http_status=429,
                     url=safe_url(url),
                 )
+            wait += RETRY_MARGIN_S
             logger.info("429 từ %s, chờ %.1f giây theo nguồn rồi gửi lại một lần", self.source, wait)
             self._sleep(wait)
             count += 1
             resp = self._send(method, url, params, json, headers)
+            self._observe(path, resp.headers)
             if resp.status_code == 429:
                 raise RateLimitError(
                     "Nguồn vẫn báo vượt giới hạn tần suất sau khi đã chờ",

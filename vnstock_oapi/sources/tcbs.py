@@ -29,8 +29,10 @@ TOKEN_MAX_AGE_S = 24 * 3600  # fallback when the JWT carries no exp; the token's
 # Intervals, asset types and index names: spec/sources/tcbs/mapping.toml, through core.vocabulary.
 # Daily and longer intervals go to bars-long-term, the rest to bars.
 LONG_TERM = ("1D", "1W", "1M")
-# Approximate bars per trading day, used only to size countBack when limit is not given.
+# Approximate bars per trading day, used only to size countBack when limit is not given. Futures trade from
+# 08:45, so a 1H day may hold 5 or 6 bars: sized up so the first days of the window are kept.
 _BARS_PER_DAY = {"1": 270, "5": 54, "15": 18, "30": 9, "60": 5}
+_FUTURES_BARS_PER_DAY = {"1": 300, "5": 60, "15": 20, "30": 10, "60": 7}
 
 
 def _login_body(creds: Credentials, otp: str | None) -> dict[str, Any]:
@@ -182,12 +184,20 @@ def _ohlc(
         "to": epoch(end_dt),
     }
     resolution = vocabulary.native(NAME, "interval", interval)
+    if asset == "futures" and interval in LONG_TERM:
+        # Daily futures bars are not read from bars-long-term: ask for 1H bars and aggregate them by day.
+        raise InputError(
+            f"Nến {interval} phái sinh của tcbs chỉ có phiên đang chạy. Lấy nến 1H rồi gộp theo ngày "
+            "(vnstock tự gộp với Market('tcbs').futures(...).ohlcv())",
+            source=NAME,
+        )
     if interval in LONG_TERM:
         params["resolution"] = resolution
         params["countBack"] = limit or {"1D": days, "1W": days // 7 + 1, "1M": days // 28 + 1}[interval]
         return Plan("stock/bars-long-term", params)
     params["resolution"] = resolution
-    params["countBack"] = limit or _trading_days(start_dt, end_dt) * _BARS_PER_DAY[resolution]
+    per_day = (_FUTURES_BARS_PER_DAY if asset == "futures" else _BARS_PER_DAY)[resolution]
+    params["countBack"] = limit or _trading_days(start_dt, end_dt) * per_day
     return Plan("stock/bars", params)
 
 

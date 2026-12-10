@@ -1,5 +1,8 @@
 source = "tcbs"
 
+futures_continuous = []
+futures_daily_from = "1H"
+
 [interval]
 "1m" = "1"
 "5m" = "5"
@@ -15,6 +18,7 @@ equity = "stock"
 etf = "stock"
 index = "index"
 warrant = "coveredWarr"
+futures = "stock"
 
 [symbol]
 UPCOMINDEX = "UPCOM"
